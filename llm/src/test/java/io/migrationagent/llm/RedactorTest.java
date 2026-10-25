@@ -22,6 +22,14 @@ class RedactorTest {
     }
 
     @Test
+    void redactsAnOpenAiStyleKey() {
+        String result = Redactor.redact("invalid key sk-proj-AbCdEfGhIjKlMnOpQrStUvWx_1234");
+
+        assertThat(result).doesNotContain("sk-proj-");
+        assertThat(result).contains("[REDACTED]");
+    }
+
+    @Test
     void redactsABearerToken() {
         String result = Redactor.redact("Header: Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345");
 

@@ -1,0 +1,12 @@
+# Real provider keys must never end up inside an image layer.
+.env
+*.env.docx
+.git
+runs/
+**/target/
+.idea/
+*.iml
+.vscode/
+.DS_Store
+infra/.terraform/
+infra/*.tfstate*

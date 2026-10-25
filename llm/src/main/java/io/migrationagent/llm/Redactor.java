@@ -13,11 +13,12 @@ import java.util.regex.Pattern;
  */
 public final class Redactor {
 
-    // Known key shapes for the three configured providers, plus a generic
-    // fallback for long bearer-token-looking strings.
+    // Known key shapes for the configured providers, plus a generic
+    // fallback for long bearer-token-looking strings. The "sk-" pattern
+    // covers both OpenAI (sk-..., sk-proj-...) and OpenRouter (sk-or-...).
     private static final Pattern[] KEY_PATTERNS = {
             Pattern.compile("gsk_[A-Za-z0-9]{20,}"),
-            Pattern.compile("sk-or-[A-Za-z0-9-]{20,}"),
+            Pattern.compile("sk-[A-Za-z0-9_-]{20,}"),
             Pattern.compile("AIza[A-Za-z0-9_-]{30,}"),
             Pattern.compile("Bearer\\s+[A-Za-z0-9._-]{20,}")
     };

@@ -7,3 +7,9 @@ runs/*/workspace/
 *.iml
 .vscode/
 .DS_Store
+
+infra/.terraform/
+infra/.terraform.lock.hcl.bak
+infra/*.tfstate
+infra/*.tfstate.*
+infra/*.tfvars

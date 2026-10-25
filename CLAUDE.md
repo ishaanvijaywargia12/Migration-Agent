@@ -89,6 +89,16 @@ invocation, not a loop over the whole matrix — every mode except
 which combinations actually get run is left to whoever's paying for them
 (in time, if nothing else).
 
+```
+SPRINGSHIFT_API_TOKEN=$(openssl rand -hex 32) java -jar cli/target/migration-agent.jar serve --port 8080
+```
+
+Serves the `migrate` pipeline (shared via `MigrationPipeline`) as an async,
+bearer-token-authenticated HTTP job API: `POST /jobs`, `GET /jobs/{id}`,
+`GET /jobs/{id}/trace`, unauthenticated `GET /health`. Refuses to start
+without a 32+ character token. See [infra/README.md](infra/README.md) for the
+container image and AWS deployment.
+
 ## Conventions
 
 - Java 21 language level (`maven.compiler.release`), even though the JDK
@@ -330,7 +340,9 @@ tests across the whole reactor now, all passing, zero Docker/network needed.
   numbers and the two bugs this run caught (above).
 
 **Phase 6 (eval harness, ablations, README)**: eval harness implemented and
-unit-tested (120 tests across the whole reactor now). Both benchmark repos
+unit-tested (121 tests across the whole reactor at the end of Phase 6 —
+previously recorded here and in the README as "120", a miscount caught by
+summing Surefire's per-module totals). Both benchmark repos
 now have the full 5-mode ablation matrix run for real (`OPENREWRITE_ONLY`,
 `HYBRID`, `LLM_ONLY`, `HYBRID_NO_TRIAGE`, `HYBRID_NO_CASCADE`) — see
 `runs/eval-results.md` for all 12 recorded rows. **README written** (see
@@ -391,13 +403,58 @@ now have the full 5-mode ablation matrix run for real (`OPENREWRITE_ONLY`,
   of `MigrateCommand`'s orchestration rather than extracting a shared
   pipeline class this late in the project — a scope call, not an oversight,
   flagged in the file's own Javadoc as worth unifying in a future pass.
-- **Not done yet**: no real `evaluate` invocations have been run (every
-  mode past `openrewrite_only` costs real free-tier spend, and today's
-  budget already has real usage from the eladmin `migrate` run above), so
-  `runs/eval-results.md` doesn't exist yet and the README has no real
-  numbers to be built from. "Never invent metrics" means the README can't
-  be written as filler text now and backfilled later — it waits for actual
-  runs.
+- **The petclinic 22-vs-23 `files_changed` discrepancy, root-caused**: the
+  recipe's only change to `mvnw.cmd` is LF→CRLF line endings
+  (`git diff --ignore-cr-at-eol` on it is empty), and JGit's diff counts
+  that file inconsistently. On the same workspace, `GitDiffSummarizer`
+  reported 22 while CLI `git status` reported 23, and the in-container
+  `serve` run's JGit reported 23. So 22 is the count of files with real
+  content changes. `GitDiffSummarizer` still doesn't treat line-ending-only
+  changes deterministically.
+
+**Phase 7 (cloud service)**: `MigrateCommand`'s orchestration is extracted
+into `MigrationPipeline`, which `migrate` and the new `serve` both use.
+`serve` (`JobServer` + `MigrationJobs`) is an async HTTP job API on the
+JDK's built-in `HttpServer`. Features:
+- bearer auth, fail-closed below 32 chars, compared in constant time
+- GitHub-HTTPS-and-full-SHA-only input validation, since the URL goes
+  straight to a server-side git clone
+- one worker with a bounded queue (429 when full)
+- `Redactor`-scrubbed job errors
+
+The job's `resolved` field uses the same bar as the eval harness: a clean
+build, plus a Boot 3.x parent, plus `PostSuccessVerifier` passing.
+Unit-tested with 8 tests against a real local server (130 tests total).
+`Redactor` also gained the OpenAI `sk-`/`sk-proj-` key shape, which was
+missed when `openai` was added as a BYOK provider.
+- `Dockerfile`: Docker-outside-of-Docker. Sandboxed builds run as siblings
+  on the host daemon through a mounted `docker.sock`. `.dockerignore`
+  keeps `.env` out of the image; checked by searching the built image.
+- **Verified end to end in a real container** on Docker Desktop, with
+  identical-path mounts. A real spring-petclinic job through the HTTP API
+  finished `resolved: true`: 41/41 tests on JDK 17, a Boot 3.5.16 parent,
+  no leaked sandbox containers, about 23 minutes on a cold `.m2`. Getting
+  there surfaced two real bugs, both of which failed honestly as
+  `resolved: false`:
+  - Testcontainers' Ryuk couldn't connect back to a host-published port
+    from inside the container. Fixed by disabling Ryuk in the image and
+    adding a startup sweep that removes only containers carrying our
+    `io.migrationagent.sandbox` label. Tested: a planted labelled orphan
+    was removed and an unlabelled control container survived.
+  - The 1200s recipe timeout was too short for a cold Maven cache, which
+    every fresh cloud host starts with. `serve` now defaults to 2400s.
+- `infra/`: Terraform for AWS. ECS on EC2 (Fargate has no Docker daemon
+  for the sandbox), API Gateway HTTP API → VPC link → Cloud Map SRV →
+  bridge-mode task, no NAT gateway, SSM SecureString secrets that stay
+  out of state, least-privilege IAM with no task role, IMDSv2 with hop
+  limit 1, GitHub OIDC deploy role, and a credit-burn budget.
+  `infra/README.md` explains each choice, the `docker.sock` threat model,
+  and what's still unverified. Passes `terraform fmt`/`validate` locally
+  against AWS provider 6.70.0. **Not yet applied**: it needs an AWS
+  account, and the API Gateway → Cloud Map → bridge-mode path is untested
+  until the first real deploy.
+- `.github/workflows/`: CI (tests, `terraform fmt`/`validate`, image
+  build) on every push, and a manual-only OIDC deploy.
 
 Secrets action item from Phase 0 is now resolved: real keys are in `.env`
 (gitignored), and `api_keys.env.docx` has been deleted.

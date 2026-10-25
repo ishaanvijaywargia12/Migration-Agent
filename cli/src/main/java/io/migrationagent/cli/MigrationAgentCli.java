@@ -6,7 +6,8 @@ import picocli.CommandLine;
         name = "migration-agent",
         mixinStandardHelpOptions = true,
         version = "migration-agent 0.1.0",
-        subcommands = {BaselineCommand.class, RewriteCommand.class, MigrateCommand.class, EvaluateCommand.class},
+        subcommands = {BaselineCommand.class, RewriteCommand.class, MigrateCommand.class, EvaluateCommand.class,
+                ServeCommand.class},
         description = "Verified Spring Boot 2.7 to 3.x migration agent"
 )
 public final class MigrationAgentCli {

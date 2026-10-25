@@ -1,5 +1,7 @@
 package io.migrationagent.sandbox;
 
+import com.github.dockerjava.api.DockerClient;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.Container;
 import org.testcontainers.containers.GenericContainer;
@@ -12,6 +14,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,6 +37,9 @@ public final class TestcontainersSandboxRunner implements SandboxRunner {
 
     private static final long MEMORY_LIMIT_BYTES = 4L * 1024 * 1024 * 1024;
     private static final long CPU_LIMIT_NANOS = 2_000_000_000L;
+
+    /** Set on every sandbox container, so cleanup can never touch anyone else's containers. */
+    static final String SANDBOX_LABEL = "io.migrationagent.sandbox";
 
     static {
         // Testcontainers 1.21.3 vendors its own shaded, frozen copy of an old
@@ -97,6 +103,7 @@ public final class TestcontainersSandboxRunner implements SandboxRunner {
                 + " > " + logFile + " 2>&1; CODE=$?; cat " + logFile + "; exit $CODE";
 
         try (GenericContainer<?> container = new GenericContainer<>(DockerImageName.parse(image))
+                .withLabel(SANDBOX_LABEL, "true")
                 .withFileSystemBind(repoDir.toAbsolutePath().toString(), "/workspace", BindMode.READ_WRITE)
                 .withFileSystemBind(m2CacheDir.toAbsolutePath().toString(), "/root/.m2", BindMode.READ_WRITE)
                 .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig()
@@ -121,6 +128,26 @@ public final class TestcontainersSandboxRunner implements SandboxRunner {
                 // compared to failing an otherwise-successful build.
             }
         }
+    }
+
+    /**
+     * Force-removes sandbox containers left behind by a previous process that
+     * died mid-build. Normally Testcontainers' Ryuk sidecar does this, but
+     * Ryuk needs a network path from this process back to a host-published
+     * port, which doesn't exist when this process itself runs in a container
+     * driving the host daemon (Docker-outside-of-Docker) — so the server
+     * disables Ryuk and calls this once at startup instead.
+     */
+    public static int removeOrphanedSandboxContainers() {
+        DockerClient docker = DockerClientFactory.instance().client();
+        List<com.github.dockerjava.api.model.Container> orphans = docker.listContainersCmd()
+                .withShowAll(true)
+                .withLabelFilter(Map.of(SANDBOX_LABEL, "true"))
+                .exec();
+        for (com.github.dockerjava.api.model.Container orphan : orphans) {
+            docker.removeContainerCmd(orphan.getId()).withForce(true).exec();
+        }
+        return orphans.size();
     }
 
     private List<String> withOfflineFlag(List<String> mavenArgs) {

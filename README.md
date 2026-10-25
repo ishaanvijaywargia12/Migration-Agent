@@ -57,7 +57,7 @@ Every model call, tool call, patch, and build result is written to
 
 ```
 ./mvnw compile
-./mvnw test                   # 117 fast unit tests, no Docker/network needed
+./mvnw test                   # 130 fast unit tests, no Docker/network needed
 ```
 
 ```
@@ -76,6 +76,23 @@ defaults.
 
 Full command reference (including `baseline`, `rewrite`, `evaluate`) is in
 [CLAUDE.md](CLAUDE.md).
+
+## Run it as a service
+
+`migration-agent serve` exposes the same pipeline as an asynchronous HTTP job
+API. Migrations take 10–20+ minutes, which is longer than any API gateway
+will hold a request open, so the API is async: `POST /jobs` returns a job
+id, and you poll `GET /jobs/{id}` for status and the full report. Every job
+route needs a bearer token, and inputs are limited to GitHub HTTPS repos at
+full commit SHAs.
+
+The [Dockerfile](Dockerfile) runs it with Docker-outside-of-Docker: build
+sandboxes start as sibling containers on the host's daemon.
+[infra/](infra/README.md) deploys it to AWS with Terraform: ECS on EC2,
+API Gateway, SSM Parameter Store, CloudWatch, and least-privilege IAM, with a
+GitHub Actions OIDC deploy and $0 cost on a new account's Free plan. That
+README also covers why it isn't Fargate, the `docker.sock` threat model, and
+what hasn't been verified yet.
 
 ## Real results (not estimated)
 
@@ -155,7 +172,7 @@ genuinely hard migration, not a bug to hide.
 
 ## Project status
 
-Phases 0–6 are implemented and unit-tested (120 tests, zero Docker/network
+Phases 0–6 are implemented and unit-tested (130 tests, zero Docker/network
 needed for `./mvnw test`). Both benchmark repos now have the full 5-mode
 ablation matrix recorded for real. See [CLAUDE.md](CLAUDE.md) for the
 detailed, phase-by-phase history — including every real bug a live run
