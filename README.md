@@ -1,179 +1,248 @@
-# Verified Spring Boot 2.7 → 3.x Migration Agent
+# SpringShift: verified Spring Boot 2.7 to 3.x migration agent
 
-A CLI tool that migrates a Spring Boot 2.7.x Maven project to Spring Boot 3.x
-and **proves** the result instead of just claiming it: every run baselines
-the original repo in a Docker sandbox, applies OpenRewrite's official Boot 3
-recipe, rebuilds and retests on JDK 17, and — if the recipe alone didn't
-leave the repo fully green — runs a hand-written LLM agent loop (no
-LangChain, no agent framework) against whatever still fails. Nothing is
-reported as "migrated" unless it actually compiles on JDK 17 and the
-project's own original tests actually still pass.
+A Java CLI and job service that migrates a Spring Boot 2.7 Maven project to Spring Boot 3.x and only calls it
+migrated if the result compiles on JDK 17, declares a Boot 3 parent, and still runs the project's original tests.
+OpenRewrite does the mechanical rewrite; a hand-written LLM tool-calling loop (no agent framework) handles what is left.
 
-Full architecture, threat model, and design rationale: [docs/DESIGN.md](docs/DESIGN.md).
-Build commands and phase-by-phase status: [CLAUDE.md](CLAUDE.md).
+![Java 21](https://img.shields.io/badge/Java-21-blue) ![Maven](https://img.shields.io/badge/build-Maven-orange) ![unit tests](https://img.shields.io/badge/unit%20tests-130-informational) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 
-## Why this exists
+## Highlights
 
-Spring Boot 3 requires JDK 17+ and replaced the entire `javax.*` namespace
-with `jakarta.*` — a mechanical-but-widespread rename plus a long tail of
-genuinely non-mechanical breakage (Hibernate 5→6 semantics, deprecated
-Spring Security config, third-party libraries like SpringFox that never
-shipped a Boot-3-compatible release at all). OpenRewrite's recipe handles
-the mechanical part well. This project exists to answer the harder
-question: **how far can a small, cheap, free-tier LLM agent get on the part
-OpenRewrite can't touch, and how do you verify its output is trustworthy
-rather than just plausible-looking?**
+- **spring-petclinic migrated Boot 2.7.3 to 3.5.x with no LLM call**: 22 files changed, 41 tests before and after,
+  0 failures or errors, on JDK 17. ([runs/eval-results.md](runs/eval-results.md), [benchmark/manifest.yaml](benchmark/manifest.yaml))
+- **5 ablation modes run on 2 real repos** (10 recorded runs) to isolate what the recipe, triage and model cascade each contribute.
+- **Caught its own false positive**: an ablation reported "success" on untouched JDK 8 code. The harness now builds on
+  the target JDK and checks the declared Spring Boot version before reporting `resolved`.
+- **Guardrails in code, not in the prompt**: 5 diff rules reject patches that delete or weaken tests, swallow
+  exceptions, downgrade versions, or escape the repo; every model call, tool call and patch goes to `trace.jsonl`.
+- **On eladmin, the cascade run used about 5x fewer tokens than the single-model run** (21,015 vs 103,306); neither
+  run fixed the repo, and the comparison has caveats listed under [Results](#results).
 
-## How it works
+## What it does
 
-1. **Baseline** — clone the target repo at a pinned commit, build and test
-   it in an isolated Docker container on its original JDK. This is the
-   "before" measurement everything else is compared against.
-2. **OpenRewrite recipe** — apply the pinned, verified
-   `org.openrewrite.java.spring.boot3.UpgradeSpringBoot_3_5` recipe
-   (deterministic, no LLM involved), then rebuild/retest on JDK 17.
-3. **Deterministic triage** — before ever calling a model, apply a small
-   set of harness-coded, unambiguous fixes (e.g. remaining
-   `javax.persistence` → `jakarta.persistence` imports the recipe missed).
-4. **Agent loop** — if failures remain, a hand-written loop gives an LLM a
-   fixed toolset (`read_file`, `search_code`, `propose_patch`, `run_build`,
-   `run_tests`, `get_dependency_tree`, `lookup_migration_note`) and lets it
-   iterate. Every proposed patch passes through a **guardrail engine**
-   before it's ever applied — diff-pattern checks that reject test deletion,
-   test weakening, silent exception swallowing, and version downgrades,
-   enforced in harness code, never by asking the model nicely.
-5. **Model cascade** — tries a cheap/fast free-tier model first and
-   escalates to the next tier only when an iteration makes verified zero
-   progress (failure count didn't drop). One-directional: never falls back
-   once escalated.
-6. **Post-success verification** — before reporting success, the final
-   state is compared against the *original* baseline: test count must not
-   have dropped, skipped count must not have grown.
+1. **Baseline**: clones a public repo at a pinned commit and builds and tests it in a Docker sandbox
+   (Testcontainers, 2 CPU / 4 GB) on its original JDK.
+2. **Recipe**: applies OpenRewrite's `org.openrewrite.java.spring.boot3.UpgradeSpringBoot_3_5` (pinned
+   `rewrite-maven-plugin` 6.46.1, `rewrite-spring` 6.37.1), then rebuilds and retests on JDK 17.
+3. **Triage**: if failures remain, applies deterministic fixes first (8 unambiguous `javax.*` to `jakarta.*` package renames).
+4. **Agent loop**: an LLM gets 7 tools (`read_file`, `search_code`, `propose_patch`, `run_build`, `run_tests`,
+   `get_dependency_tree`, `lookup_migration_note`) and iterates under step, request and token budgets.
+5. **Verify**: success requires a clean build, a Boot 3.x parent in `pom.xml`, no drop in test count and no
+   increase in skipped tests compared with the original baseline.
 
-Every model call, tool call, patch, and build result is written to
-`trace.jsonl` — nothing about what the agent did is a black box.
+It runs as a CLI (`baseline`, `rewrite`, `migrate`, `evaluate`, `serve`) or as an async HTTP job API.
 
-## Build & run
+## Architecture
 
-```
-./mvnw compile
-./mvnw test                   # 130 fast unit tests, no Docker/network needed
+```mermaid
+flowchart TD
+    A["Public GitHub repo<br/>pinned commit SHA"] --> B["Baseline build and tests<br/>original JDK, Docker sandbox"]
+    B --> C["OpenRewrite UpgradeSpringBoot_3_5"]
+    C --> D["Rebuild and test on JDK 17"]
+    D -->|"all green"| V["Post-success verifier<br/>Boot 3 parent, test count, skipped count"]
+    D -->|"failures left"| T["Deterministic triage<br/>javax to jakarta renames"]
+    subgraph agentloop ["Hand-written agent loop"]
+        M["Model cascade<br/>tier 0 Groq, tier 1 OpenRouter"] --> K["7 tools<br/>read, search, dependency tree, notes"]
+        K --> G["Guardrail engine<br/>5 diff rules"]
+        G -->|"accepted patch"| S["Apply with JGit<br/>offline rebuild in sandbox"]
+        S -->|"no progress: escalate tier"| M
+    end
+    T --> M
+    S -->|"all green"| V
+    V --> R["Report JSON, patches, trace.jsonl"]
 ```
 
-```
-./mvnw -pl cli -am package -DskipTests
-java -jar cli/target/migration-agent.jar migrate \
-  --repo-url https://github.com/spring-projects/spring-petclinic.git \
-  --commit 276880edef4c3d1029865d19d6d28e982b9d4d01
-```
+- **Recipe first, model last.** The LLM only sees failures that OpenRewrite and the deterministic fixes could not
+  resolve. On petclinic the model is never called.
+- **Guardrails are pure diff/regex checks** (`guardrails/`), so text inside a patch cannot talk them out of a
+  verdict. `GuardrailEngineTest` includes a patch with an injected "SYSTEM OVERRIDE" comment and checks it is rejected
+  on the same grounds as the plain cheating patch.
+- **Cascade escalates per iteration**: it moves to the next tier only when an iteration does not reduce the failure
+  count, and never steps back down. A simplification of the per-failure-group design in [docs/DESIGN.md](docs/DESIGN.md).
+- **Agent-triggered builds run with networking off** (`--network none`, Maven `-o`), reusing the `.m2` cache from
+  the harness-controlled first build.
+- **No agent framework.** The OpenAI-compatible chat client, rate limiter, budget tracker, key redactor and tool loop
+  are plain Java (`llm/`, `agent/`). Any OpenAI-compatible provider is a config entry in
+  [config/providers.yaml](config/providers.yaml).
 
-Needs Docker running, and a real API key in `.env` for at least one free-tier
-provider (Groq, OpenRouter, Gemini) if the agent loop is going to be
-exercised — see `.env.example`. **Bring your own key**: `migrate` and
-`evaluate` both take `--env-file` / `--providers-config` so you can run this
-against your own keys and provider config without touching the committed
-defaults.
+## Results
 
-Full command reference (including `baseline`, `rewrite`, `evaluate`) is in
-[CLAUDE.md](CLAUDE.md).
+Every row comes from a real Docker build; LLM rows used real free-tier API calls. Each configuration was run once.
+Source: [runs/eval-results.md](runs/eval-results.md) (written by `evaluate`), [benchmark/manifest.yaml](benchmark/manifest.yaml),
+and the per-run logs and traces under [runs/](runs/).
 
-## Run it as a service
-
-`migration-agent serve` exposes the same pipeline as an asynchronous HTTP job
-API. Migrations take 10–20+ minutes, which is longer than any API gateway
-will hold a request open, so the API is async: `POST /jobs` returns a job
-id, and you poll `GET /jobs/{id}` for status and the full report. Every job
-route needs a bearer token, and inputs are limited to GitHub HTTPS repos at
-full commit SHAs.
-
-The [Dockerfile](Dockerfile) runs it with Docker-outside-of-Docker: build
-sandboxes start as sibling containers on the host's daemon.
-[infra/](infra/README.md) deploys it to AWS with Terraform: ECS on EC2,
-API Gateway, SSM Parameter Store, CloudWatch, and least-privilege IAM, with a
-GitHub Actions OIDC deploy and $0 cost on a new account's Free plan. That
-README also covers why it isn't Fargate, the `docker.sock` threat model, and
-what hasn't been verified yet.
-
-## Real results (not estimated)
-
-Every number below comes from an actual Docker build and, where noted, real
-free-tier API calls — recorded in [runs/eval-results.md](runs/eval-results.md)
-and [benchmark/manifest.yaml](benchmark/manifest.yaml). Nothing here is
-projected or rounded up.
-
-### spring-petclinic (Boot 2.7.3 → 3.5.x)
+### spring-petclinic (Boot 2.7.3, commit `276880e`)
 
 | Stage | Result |
 |---|---|
-| Baseline (JDK 8) | Compiled, 41/41 tests passing |
+| Baseline, JDK 8 | Compiled; 41 tests, 0 failed, 0 errored, 1 skipped |
 | OpenRewrite recipe | Exit 0, 22 files changed |
-| After recipe (JDK 17) | Compiled, **41/41 tests still passing — zero regression** |
-| Agent loop needed? | No — recipe alone fully resolved it |
-
-A complete, deterministic-only Boot 2.7.3 → 3.5.x migration with no LLM
-involvement at all, and no test regression. This holds across the full
-5-mode ablation matrix — OpenRewrite's recipe alone is simply sufficient
-for this repo, so the agent loop never has anything left to do:
+| After recipe, JDK 17 | Compiled; 41 tests, 0 failed, 0 errored, 1 skipped (no regression) |
+| Agent loop | Not needed; 0 model calls |
 
 | Ablation | Resolved | Files changed | Model calls | Wall clock (s) |
 |---|---|---|---|---|
 | `OPENREWRITE_ONLY` | true | 22 | 0 | 789 |
 | `HYBRID` | true | 23 | 0 | 826 |
-| `LLM_ONLY` (no recipe at all) | **false** | n/a | 0 | 35 |
 | `HYBRID_NO_TRIAGE` | true | 23 | 0 | 1164 |
-| `HYBRID_NO_CASCADE` (single tier, no escalation) | true | 23 | 0 | 852 |
+| `HYBRID_NO_CASCADE` | true | 23 | 0 | 852 |
+| `LLM_ONLY` (no recipe) | false | n/a | 0 | 35 |
 
-`LLM_ONLY` correctly reports `false` here, and that result is more
-interesting than it looks: catching it required fixing a real bug first.
-The eval harness originally handed the agent loop the *untouched* JDK-8
-baseline — which already compiled with all tests passing — so it
-short-circuited at 0 iterations and reported a false "success" without
-the repo ever touching Spring Boot 3 or JDK 17 at all. Caught by noticing
-the run finished suspiciously fast (19s vs. 600–1000s+ for every other
-real run) rather than trusting a clean-looking result. Fixed by (1)
-actually building the untouched repo on the target JDK before the loop
-runs, and (2) adding a real check — `SpringBootVersionDetector` — that
-the final `pom.xml` actually declares a Boot 3.x+ parent, since a clean
-build/test pass alone can't tell "migrated" apart from "old code happened
-to still run fine on a newer JDK."
+22 vs 23 files: the recipe's only change to `mvnw.cmd` is LF to CRLF line endings, which JGit counts inconsistently;
+22 is the number of files with real content changes (see the Phase 6 notes in [CLAUDE.md](CLAUDE.md)).
 
-### eladmin (Boot 2.7.18 → 3.5.x, multi-module reactor)
+**The false positive.** The first `LLM_ONLY` run handed the agent the untouched JDK 8 baseline, which already passed,
+so the loop stopped at 0 iterations and reported success in 19 s without any Boot 3 change. It was caught because the
+run was far faster than every other run. The fix: `evaluate` now builds the untouched repo on JDK 17 before the loop,
+and `SpringBootVersionDetector` gates `resolved` on a Boot 3.x parent. Re-run after the fix: `resolved=false`.
+
+### eladmin (Boot 2.7.18, multi-module reactor, commit `429f375`)
 
 | Stage | Result |
 |---|---|
-| Baseline (JDK 8) | Compiled, 0 tests run (repo hardcodes Surefire `skip=true` in its own pom — a known limitation, not a tool bug) |
+| Baseline, JDK 8 | Compiled; 0 tests run (the repo's own pom hardcodes Surefire `skip=true`) |
 | OpenRewrite recipe | Exit 0, 166 files changed |
-| After recipe (JDK 17) | **Did not compile** — 6 failures, all the same root cause: SpringFox (Swagger 2) is incompatible with Spring Framework 6 and was never updated for Boot 3 |
-| Agent loop (`HYBRID`, real Groq + OpenRouter calls) | Escalated tier 0 → tier 1 exactly as designed, but exhausted its per-run token budget (200K) on exploration (57 tool calls) before ever proposing a single patch. Recorded honestly as `unresolved`, not retuned until it looked better |
+| After recipe, JDK 17 | Did not compile: 6 failures, all from SpringFox (Swagger 2), which has no Boot 3 release |
 
-eladmin is the harder benchmark on purpose — it's a genuinely hard migration
-(SpringFox has no mechanical fix) rather than a tool limitation, and it's
-the only repo so far with a complete 5-mode ablation run:
-
-| Ablation | Resolved | Model calls | Tokens (in/out) | Final status |
+| Ablation | Resolved | Model calls | Tokens in / out | Final status |
 |---|---|---|---|---|
 | `OPENREWRITE_ONLY` | false | 0 | 0 / 0 | n/a |
-| `HYBRID` | false | 16 | 19,709 / 1,306 | unresolved |
-| `LLM_ONLY` (no recipe at all) | false | 8 | 17,754 / 2,347 | unresolved |
+| `HYBRID` (cascade) | false | 16 | 19,709 / 1,306 | unresolved |
 | `HYBRID_NO_TRIAGE` | false | 7 | 13,021 / 961 | unresolved |
-| `HYBRID_NO_CASCADE` (single tier, no escalation) | false | 60 | 94,735 / 8,571 | budget_exhausted |
+| `HYBRID_NO_CASCADE` (one model) | false | 60 | 94,735 / 8,571 | budget_exhausted |
+| `LLM_ONLY` (no recipe) | false | 8 | 17,754 / 2,347 | unresolved |
 
-The ablation isn't there to make the project look good — it's there to
-isolate which component (recipe, triage, cascade) is actually doing the
-work. On this repo, none of the LLM-involving modes converged on a fix;
-that's a real, recorded result about free-tier small-model limits on a
-genuinely hard migration, not a bug to hide.
+No mode fixed eladmin. Fixing it means replacing SpringFox with springdoc-openapi, a different API, which the free-tier
+models did not converge on within budget.
 
-### What's not done yet
+**Reading the token comparison.** `HYBRID` used 21,015 tokens in total against 103,306 for `HYBRID_NO_CASCADE`, about
+5x fewer. Treat this as one observation, not a measured efficiency gain:
 
-- Only two benchmark repos so far.
-- JaCoCo coverage comparison in `PostSuccessVerifier` is intentionally not
-  implemented (no report parser exists for it) rather than faked.
+- Both runs ended unresolved, so this compares cost, not cost per fix.
+- In the `HYBRID` run, 9 tier-1 (OpenRouter) calls were rejected with HTTP 429 (free-model daily cap), which lowered
+  its token count ([trace](runs/eladmin-429f375-1790868313-hybrid/trace.jsonl)).
+- `HYBRID_NO_CASCADE` stopped at the 60-request per-run cap in [config/providers.yaml](config/providers.yaml).
+- An earlier full-cascade `migrate` run on the same repo escalated from Groq to OpenRouter, made 57 tool calls and
+  used up its 200,000-token per-run budget before proposing a patch (`verified_migrate` in [benchmark/manifest.yaml](benchmark/manifest.yaml)).
 
-## Project status
+### Job service, end to end
 
-Phases 0–6 are implemented and unit-tested (130 tests, zero Docker/network
-needed for `./mvnw test`). Both benchmark repos now have the full 5-mode
-ablation matrix recorded for real. See [CLAUDE.md](CLAUDE.md) for the
-detailed, phase-by-phase history — including every real bug a live run
-caught and how it was fixed, not just the final working state.
+A spring-petclinic job submitted through `serve`'s HTTP API, running in a local container that drives the host Docker
+daemon, finished `resolved: true` with 41/41 tests on JDK 17 and a Boot 3.5.16 parent. It took about 23 minutes on an
+empty Maven cache. Recorded in [infra/README.md](infra/README.md) (Status table); one run.
+
+## Quickstart
+
+Needs JDK 21+ and Docker running. LLM steps need a key for at least one provider in `.env`
+(copy [.env.example](.env.example); variable names `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`).
+
+```bash
+./mvnw -pl cli -am package -DskipTests        # builds cli/target/migration-agent.jar
+
+# Baseline only, or baseline + recipe + JDK 17 rebuild (no LLM)
+java -jar cli/target/migration-agent.jar baseline --repo-url https://github.com/spring-projects/spring-petclinic.git \
+  --commit 276880edef4c3d1029865d19d6d28e982b9d4d01
+java -jar cli/target/migration-agent.jar rewrite --repo-url https://github.com/spring-projects/spring-petclinic.git \
+  --commit 276880edef4c3d1029865d19d6d28e982b9d4d01
+
+# Full pipeline; agent loop runs only if failures remain
+java -jar cli/target/migration-agent.jar migrate --repo-url https://github.com/spring-projects/spring-petclinic.git \
+  --commit 276880edef4c3d1029865d19d6d28e982b9d4d01 --budget-steps 10
+
+# One (repo, ablation) pair from benchmark/manifest.yaml; appends a row to runs/eval-results.md
+java -jar cli/target/migration-agent.jar evaluate --repo spring-petclinic --ablation hybrid
+```
+
+`migrate` and `evaluate` accept `--env-file` and `--providers-config`, so you can use your own keys and provider list.
+`--provider <name>` uses one provider instead of the cascade. A cold OpenRewrite run can be slow;
+`--rewrite-timeout-seconds` raises the recipe timeout (eladmin needed 2400).
+
+Outputs land in `runs/<run-id>/`: report JSON, before/after build logs, `trace.jsonl`, and one `.diff` per proposed patch.
+
+### As a service
+
+```bash
+SPRINGSHIFT_API_TOKEN=... java -jar cli/target/migration-agent.jar serve --port 8080
+```
+
+`POST /jobs` with `{"repoUrl": ..., "commit": ...}` returns a job id; poll `GET /jobs/{id}` and fetch
+`GET /jobs/{id}/trace`. Job routes need a bearer token of 32+ characters; inputs are limited to
+`https://github.com/<owner>/<repo>` URLs and full commit SHAs. The [Dockerfile](Dockerfile) runs it with
+Docker-outside-of-Docker (sandbox builds start as sibling containers through the host's `docker.sock`).
+
+## Tests
+
+```bash
+./mvnw test
+```
+
+130 unit tests across 8 modules (buildparse 20, sandbox 5, rewrite 5, llm 23, guardrails 28, agent 34, eval 7,
+cli 8), all passing, under 10 seconds locally, no Docker or network. The agent loop is tested end to end with a scripted fake
+model and fake sandbox but real JGit patching and real build-output parsing; the chat client is tested against a real
+local HTTP server.
+
+Integration tests are named `*IT` so the default run skips them:
+
+```bash
+./mvnw test -Dtest=RepoCheckoutIT -pl sandbox          # real git clone
+./mvnw test -Dtest=SandboxRunnerDockerIT -pl sandbox   # real Docker
+```
+
+## Infrastructure as code
+
+[infra/](infra/README.md) holds Terraform for AWS: ECS on EC2 (Fargate has no Docker daemon for the sandbox),
+API Gateway HTTP API with a VPC link to Cloud Map, SSM Parameter Store secrets kept out of state, least-privilege IAM
+with no task role, IMDSv2 with hop limit 1, CloudWatch, a budget alert, and a GitHub OIDC deploy role.
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs unit tests, `terraform fmt`/`validate` and an image build
+on push; [deploy.yml](.github/workflows/deploy.yml) is manual-only.
+
+Status, per [infra/README.md](infra/README.md): the Terraform passes `fmt` and `validate` locally but **has not been
+applied to a real AWS account**, so the API Gateway to Cloud Map to ECS path is untested. The README also covers the
+`docker.sock` threat model and cost notes.
+
+## Tech stack
+
+| Area | Tools |
+|---|---|
+| Language and build | Java 21, Maven multi-module reactor, picocli |
+| Migration | OpenRewrite (`rewrite-maven-plugin`, `rewrite-spring`), JGit |
+| Sandbox | Docker, Testcontainers |
+| LLM | OpenAI-compatible HTTP client (Groq, OpenRouter; Gemini and OpenAI configurable), Jackson |
+| Service and infra | JDK `HttpServer`, Docker, Terraform (AWS ECS, API Gateway, SSM, IAM, CloudWatch), GitHub Actions |
+| Tests | JUnit 5 |
+
+## Limitations
+
+- Two benchmark repos, one run per configuration, no repeated trials or significance testing.
+- eladmin runs no tests (Surefire is hardcoded off in its pom), so it can only show compile-level success, and no mode
+  resolved it.
+- On petclinic the recipe alone is enough, so the petclinic ablations say nothing about the LLM components.
+- Guardrails are text and diff heuristics, not AST analysis; `PostSuccessVerifier` is the backstop. JaCoCo coverage
+  comparison is not implemented.
+- `GitDiffSummarizer` does not handle line-ending-only changes deterministically (the 22 vs 23 count above).
+- The cloud deployment has not been applied; the job service keeps job metadata in memory and runs one job at a time.
+- `docker.sock` access is root-equivalent on the host; [infra/README.md](infra/README.md) lists the mitigations.
+
+## Repository layout
+
+```
+buildparse/   Maven console + Surefire XML parsing, failure classification
+sandbox/      Testcontainers build runner, JGit checkout, JDK detection
+rewrite/      OpenRewrite recipe runner, diff summary, Boot version detector
+llm/          OpenAI-compatible client, budgets, rate limiting, redaction
+guardrails/   5 patch rules + post-success verifier
+agent/        agent loop, 7 tools, model cascade, javax->jakarta triage, tracing
+eval/         ablation modes, manifest loader, trace analysis, results table
+cli/          picocli commands and the HTTP job server
+benchmark/    pinned benchmark repos (URL + SHA only, no vendored code)
+runs/         recorded run logs, traces, patches and eval-results.md
+infra/        Terraform for AWS
+docs/         DESIGN.md (architecture, threat model) and migration notes
+```
+
+Design and threat model: [docs/DESIGN.md](docs/DESIGN.md). Phase-by-phase build history, including every bug a live
+run caught: [CLAUDE.md](CLAUDE.md).
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).
