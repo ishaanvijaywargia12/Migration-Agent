@@ -4,7 +4,7 @@ A Java CLI and job service that migrates a Spring Boot 2.7 Maven project to Spri
 migrated if the result compiles on JDK 17, declares a Boot 3 parent, and still runs the project's original tests.
 OpenRewrite does the mechanical rewrite; a hand-written LLM tool-calling loop (no agent framework) handles what is left.
 
-![Java 21](https://img.shields.io/badge/Java-21-blue) ![Maven](https://img.shields.io/badge/build-Maven-orange) ![unit tests](https://img.shields.io/badge/unit%20tests-130-informational) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+[![CI](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml) ![Java 21](https://img.shields.io/badge/Java-21-blue) ![Maven](https://img.shields.io/badge/build-Maven-orange) ![unit tests](https://img.shields.io/badge/unit%20tests-130-informational) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 
 ## Highlights
 
@@ -194,7 +194,7 @@ Integration tests are named `*IT` so the default run skips them:
 API Gateway HTTP API with a VPC link to Cloud Map, SSM Parameter Store secrets kept out of state, least-privilege IAM
 with no task role, IMDSv2 with hop limit 1, CloudWatch, a budget alert, and a GitHub OIDC deploy role.
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs unit tests, `terraform fmt`/`validate` and an image build
-on push; [deploy.yml](.github/workflows/deploy.yml) is manual-only.
+on push (all three jobs pass on GitHub Actions); [deploy.yml](.github/workflows/deploy.yml) is manual-only.
 
 Status, per [infra/README.md](infra/README.md): the Terraform passes `fmt` and `validate` locally but **has not been
 applied to a real AWS account**, so the API Gateway to Cloud Map to ECS path is untested. The README also covers the
