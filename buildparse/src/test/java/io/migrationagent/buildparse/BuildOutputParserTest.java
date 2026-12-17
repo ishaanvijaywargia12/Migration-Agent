@@ -79,4 +79,14 @@ class BuildOutputParserTest {
             throw new UncheckedIOException(e);
         }
     }
+
+    @Test
+    void aCompileErrorMeansNotCompiledEvenIfAnotherModuleAlreadyRanItsTests() throws Exception {
+        BuildResult result = parser.parse(
+                "[ERROR] /workspace/web/src/main/java/com/example/Web.java:[3,8] cannot find symbol\n",
+                fixtureRepoRoot(), Duration.ofSeconds(1), 1);
+
+        assertThat(result.testsRan()).isTrue();
+        assertThat(result.compiled()).isFalse();
+    }
 }

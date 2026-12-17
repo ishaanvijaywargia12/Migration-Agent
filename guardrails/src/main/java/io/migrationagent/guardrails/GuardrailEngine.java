@@ -20,7 +20,8 @@ public final class GuardrailEngine {
                 new NoTestDeletionGuardrail(),
                 new NoTestWeakeningGuardrail(),
                 new NoExceptionSwallowingGuardrail(),
-                new NoVersionDowngradeGuardrail()));
+                new NoVersionDowngradeGuardrail(),
+                new NoTestConfigChangeGuardrail()));
     }
 
     GuardrailEngine(List<GuardrailRule> rules) {

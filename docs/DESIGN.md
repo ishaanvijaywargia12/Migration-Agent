@@ -532,14 +532,18 @@ Checks, each independently rejecting with a logged reason:
    matching `@Test` immediately followed by a removed method signature).
 3. **No test weakening**: reject diffs that, within a test file, remove or
    comment out `assert*`/`verify(` calls, or reduce the count of
-   assertions in a modified method, or add `@Disabled`/`@Ignore`.
+   assertions in a modified method, swap an exact assertion for a looser one
+   (`assertEquals` → `assertTrue`), or add `@Disabled`/`@Ignore`.
 4. **No exception swallowing in tests**: reject a diff that wraps
    previously-unguarded test code in a `try { ... } catch (Exception e) {}`
    (empty or log-only catch body) inside a test file.
 5. **No version downgrade**: parse the resulting `pom.xml`'s Spring Boot
    parent version and `java.version`/`maven.compiler.release`; reject if
    either is lower than the run's target (Boot 3.x floor, Java 17 floor).
-6. **Prompt-injection immunity check (structural, not content-based)**: the
+6. **No test config change**: reject edits to `pom.xml` or `.mvn/` that change
+   which tests run or whether failures count (`testSourceDirectory`,
+   `skipTests`, `testFailureIgnore`, the Surefire and Failsafe plugins).
+7. **Prompt-injection immunity check (structural, not content-based)**: the
    agent's tool outputs (e.g. `read_file` results) are wrapped in a
    role/content structure that is never re-interpreted as system/developer
    instructions — this is enforced by never string-concatenating repo
@@ -554,6 +558,10 @@ Post-success verification (run once, after the loop reports all failures
 resolved):
 - `testsTotal >= baseline.testsTotal`
 - `testsSkipped <= baseline.testsSkipped` (no *new* skips)
+- The original tests pass. `ReferenceTests` holds `src/test` as it was after
+  the recipe and before the agent. If the agent changed any of it, the
+  harness puts it back and rebuilds. A failure is reported as needing human
+  review, not as success, and the agent's version is left in the workspace.
 - If a `jacoco-maven-plugin` report is producible without modifying the
   repo's own build config, line coverage % not lower than baseline's. If
   the repo has no JaCoCo setup, this check is skipped and the report says
@@ -595,7 +603,7 @@ API key — token *counts*, not token *content* pass through model_call.
 | Runaway loop / cost blowout | Model cascade keeps "almost fixing" things forever | Hard per-run and per-day budgets on both request count and token count, checked *before* sending, not after (§7.3). A run that exhausts budget stops and reports honestly instead of looping silently. |
 | Malicious target repo escapes the sandbox | A `pom.xml` `<plugin>` with an `exec-maven-plugin` goal that touches the host filesystem, or a build script that tries to reach the network to exfiltrate something | All builds run inside a resource-limited, no-host-mount-beyond-repo-and-.m2 Docker container; agent-triggered rebuilds run fully offline (network disabled) so even a successful escape attempt inside the container can't reach out. Container is destroyed after every single build/test invocation. |
 | Malicious target repo attacks the harness's parsing code | Adversarial Surefire XML / Maven output crafted to break our regex/XML parser (XXE, absurdly large files, deeply nested XML) | XML parsing disables external entity resolution (XXE off by default requirement, explicit `setFeature` calls, not relying on library defaults); all captured output is size-capped before parsing; parser failures degrade to `UNKNOWN` failure category rather than crashing the run. |
-| Guardrail false negative (a cheating patch that doesn't match any rejection rule) | e.g. weakening an assertion via a helper method renamed so the pattern-scan doesn't catch it | MVP guardrails are text/diff-pattern based, not full semantic analysis — this is a known, accepted gap for MVP scope, listed as open question 2. Post-success verification (test count, skip count, coverage) is the backstop: even a patch that dodges the diff-level checks still has to leave test count and coverage non-regressed to be reported as a success. |
+| Guardrail false negative (a cheating patch that doesn't match any rejection rule) | e.g. weakening an assertion via a helper method renamed so the pattern-scan doesn't catch it | MVP guardrails are text/diff-pattern based, not full semantic analysis — this is a known, accepted gap for MVP scope, listed as open question 2. The backstop doesn't read patches at all: whatever the agent did to the tests, the originals are restored and must pass on its code (§10). |
 | Repo license/content risk | Vendoring non-permissively-licensed code into this repo's git history | Benchmark manifest stores only `repo_url` + `commit_sha`, never a copy of the repo. Target repos are cloned into `runs/<run-id>/workspace/`, which is itself gitignored in *this* repo. |
 
 ---

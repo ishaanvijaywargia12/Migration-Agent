@@ -10,12 +10,12 @@ import io.migrationagent.agent.LookupMigrationNoteTool;
 import io.migrationagent.agent.ModelCascade;
 import io.migrationagent.agent.ProposePatchTool;
 import io.migrationagent.agent.ReadFileTool;
+import io.migrationagent.agent.ReferenceTests;
 import io.migrationagent.agent.RunBuildTool;
 import io.migrationagent.agent.RunTestsTool;
 import io.migrationagent.agent.SearchCodeTool;
 import io.migrationagent.agent.TraceWriter;
 import io.migrationagent.buildparse.BuildResult;
-import io.migrationagent.guardrails.PostSuccessVerifier;
 import io.migrationagent.rewrite.GitDiffSummarizer;
 import io.migrationagent.rewrite.RepoDiff;
 import io.migrationagent.rewrite.SpringBootMigrationRecipe;
@@ -33,8 +33,8 @@ import java.util.List;
 
 /**
  * The full migrate flow — baseline, OpenRewrite recipe, agent loop on
- * whatever still fails, then {@link PostSuccessVerifier} against the
- * original baseline. Shared by {@link MigrateCommand} (CLI) and
+ * whatever still fails, then {@link MigrationVerifier} against the
+ * original baseline and the original tests. Shared by {@link MigrateCommand} (CLI) and
  * {@link ServeCommand} (HTTP job API) so both run the exact same verified
  * code path rather than two copies that can drift.
  */
@@ -88,9 +88,10 @@ final class MigrationPipeline {
         int afterJdk = SpringBootMigrationRecipe.REQUIRED_JDK_MAJOR_VERSION;
 
         if (rewriteResult.exitCode() != 0) {
-            System.out.println("Recipe did not complete successfully — stopping before the agent loop.");
+            System.out.println(RecipeFailure.describe(rewriteResult));
             MigrateReport report = writeReport(request, runDir, beforeJdk, beforeBuild, rewriteResult.exitCode(),
-                    diff, afterJdk, null, false, List.of(), beforeBuild, List.of(), startedAt);
+                    diff, afterJdk, null, false, List.of(),
+                    new MigrationVerifier.Verdict(false, beforeBuild, List.of(), List.of()), startedAt);
             return new Outcome(runDir, report);
         }
 
@@ -98,6 +99,7 @@ final class MigrationPipeline {
         BuildResult afterRewriteBuild = BuildAndTestStep.run(
                 runner, workspace, afterJdk, request.buildTimeout(), runDir.resolve("after-build-output.log"));
 
+        ReferenceTests originalTests = ReferenceTests.captureBeforeAgent(workspace);
         BuildResult finalBuild = afterRewriteBuild;
         boolean agentLoopUsed = false;
         List<String> cascadeProviders = List.of();
@@ -130,20 +132,14 @@ final class MigrationPipeline {
             agentLoopUsed = true;
         }
 
-        List<String> postSuccessViolations = List.of();
-        if (AgentLoop.isResolved(finalBuild)) {
-            PostSuccessVerifier.PostSuccessVerdict verdict = new PostSuccessVerifier().verify(beforeBuild, finalBuild);
-            postSuccessViolations = verdict.violations();
-            if (!verdict.passed()) {
-                System.out.println("WARNING: reported success failed post-success verification: "
-                        + postSuccessViolations);
-            }
-        }
+        MigrationVerifier.Verdict verdict = MigrationVerifier.verify(
+                beforeBuild, finalBuild, originalTests, workspace,
+                () -> BuildAndTestStep.run(runner, workspace, afterJdk, request.buildTimeout(),
+                        runDir.resolve("original-tests-build-output.log")));
 
-        printSummary(beforeBuild, rewriteResult, diff, afterRewriteBuild, agentLoopUsed, finalBuild, postSuccessViolations);
+        printSummary(beforeBuild, rewriteResult, diff, afterRewriteBuild, agentLoopUsed, verdict);
         MigrateReport report = writeReport(request, runDir, beforeJdk, beforeBuild, rewriteResult.exitCode(), diff,
-                afterJdk, afterRewriteBuild, agentLoopUsed, cascadeProviders, finalBuild, postSuccessViolations,
-                startedAt);
+                afterJdk, afterRewriteBuild, agentLoopUsed, cascadeProviders, verdict, startedAt);
         return new Outcome(runDir, report);
     }
 
@@ -155,8 +151,8 @@ final class MigrationPipeline {
 
     private void printSummary(
             BuildResult beforeBuild, SandboxResult rewriteResult, RepoDiff diff,
-            BuildResult afterRewriteBuild, boolean agentLoopUsed, BuildResult finalBuild,
-            List<String> postSuccessViolations) {
+            BuildResult afterRewriteBuild, boolean agentLoopUsed, MigrationVerifier.Verdict verdict) {
+        BuildResult finalBuild = verdict.build();
         System.out.println();
         System.out.println("=== Migrate Result ===");
         System.out.println("Before:        compiled=" + beforeBuild.compiled() + " tests=" + beforeBuild.testsTotal());
@@ -165,21 +161,21 @@ final class MigrationPipeline {
                 + " tests=" + afterRewriteBuild.testsTotal()
                 + " failed=" + afterRewriteBuild.testsFailed());
         System.out.println("Agent loop used: " + agentLoopUsed);
-        System.out.println("Final:         resolved=" + AgentLoop.isResolved(finalBuild)
+        System.out.println("Final:         resolved=" + verdict.resolved()
                 + " compiled=" + finalBuild.compiled()
                 + " tests=" + finalBuild.testsTotal()
                 + " failed=" + finalBuild.testsFailed()
                 + " errored=" + finalBuild.testsErrored());
         System.out.println("Post-success verification: "
-                + (postSuccessViolations.isEmpty() ? "passed" : "FAILED " + postSuccessViolations));
+                + (verdict.resolved() ? "passed"
+                        : verdict.violations().isEmpty() ? "not reached" : "FAILED " + verdict.violations()));
         System.out.println();
     }
 
     private MigrateReport writeReport(
             Request request, Path runDir, int beforeJdk, BuildResult beforeBuild, int recipeExitCode, RepoDiff diff,
             int afterJdk, BuildResult afterRewriteBuild, boolean agentLoopUsed,
-            List<String> cascadeProviders, BuildResult finalBuild,
-            List<String> postSuccessViolations, Instant startedAt) throws IOException {
+            List<String> cascadeProviders, MigrationVerifier.Verdict verdict, Instant startedAt) throws IOException {
         MigrateReport report = new MigrateReport(
                 request.repoUrl(), request.commit(),
                 SpringBootMigrationRecipe.PLUGIN_VERSION,
@@ -187,7 +183,8 @@ final class MigrationPipeline {
                 SpringBootMigrationRecipe.ACTIVE_RECIPE,
                 beforeJdk, beforeBuild, recipeExitCode, diff,
                 afterJdk, afterRewriteBuild, agentLoopUsed, cascadeProviders,
-                request.budgetSteps(), finalBuild, postSuccessViolations, startedAt);
+                request.budgetSteps(), verdict.build(), verdict.violations(),
+                verdict.editedTestFiles(), verdict.resolved(), startedAt);
         Path reportPath = runDir.resolve("migrate-report.json");
         ObjectMapper mapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())

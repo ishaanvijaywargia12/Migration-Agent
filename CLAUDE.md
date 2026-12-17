@@ -10,7 +10,7 @@ just build commands, conventions, and current status.
 ./mvnw compile                          # compile everything
 ./mvnw test                             # fast unit tests only (no Docker/network)
 ./mvnw test -Dtest=RepoCheckoutIT -pl sandbox        # real network test (JGit clone)
-./mvnw test -Dtest=SandboxRunnerDockerIT -pl sandbox # real Docker test (needs Docker running)
+./mvnw test -Dtest='*DockerIT' -pl sandbox,cli -am -Dsurefire.failIfNoSpecifiedTests=false # real Docker tests (need Docker running)
 ```
 
 Integration tests are named `*IT` deliberately positioned to avoid
@@ -458,3 +458,26 @@ missed when `openai` was added as a BYOK provider.
 
 Secrets action item from Phase 0 is now resolved: real keys are in `.env`
 (gitignored), and `api_keys.env.docx` has been deleted.
+
+**Phase 8 (original-tests check)**: implemented, unit-tested and verified
+against real Docker. 145 unit tests.
+- **The gap**: guardrails counted assertions and `PostSuccessVerifier`
+  counted tests, so a patch that changed what a test expected, with the same
+  number of both, was reported as a verified migration.
+- `agent/ReferenceTests` holds `src/test` from before the agent starts.
+  `cli/MigrationVerifier` is now the only definition of "resolved", shared
+  by `migrate`, `serve` and `evaluate`: if the agent edited a test, the
+  originals go back and the project is rebuilt. `MigrationVerifierDockerIT`
+  reproduces the cheat with real Maven.
+- `migrate` used to print a warning and exit 0 on a failed check. It now
+  records `resolved` in the report and exits 3.
+- Bugs found on the way, each with a test: Surefire reports and compiled
+  tests from the previous build were left in `target/`, so a build that
+  stopped compiling could be read as the last one that passed; a failing
+  Maven exit code was ignored when the reports looked clean; in a
+  multi-module build one module's tests hid another's compile error; a
+  removed line starting with `-- ` was parsed as a new file header; pure
+  renames, which have no `---`/`+++` lines, skipped every guardrail; triage
+  renamed `javax.transaction.xa`, which ships with the JDK. The recorded
+  petclinic results are unaffected: Maven's own logs show 41 tests and
+  BUILD SUCCESS.

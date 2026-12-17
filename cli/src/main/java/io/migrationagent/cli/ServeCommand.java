@@ -1,12 +1,9 @@
 package io.migrationagent.cli;
 
-import io.migrationagent.agent.AgentLoop;
-import io.migrationagent.rewrite.SpringBootVersionDetector;
 import io.migrationagent.sandbox.TestcontainersSandboxRunner;
 import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.concurrent.Callable;
@@ -78,7 +75,7 @@ final class ServeCommand implements Callable<Integer> {
                     repoUrl, commit, jobId, null,
                     Duration.ofSeconds(buildTimeoutSeconds), Duration.ofSeconds(rewriteTimeoutSeconds),
                     null, budgetSteps, Path.of(envFile), Path.of(providersConfig)));
-            return new MigrationJobs.Result(isVerifiedMigration(outcome), outcome.runDir());
+            return new MigrationJobs.Result(outcome.report().resolved(), outcome.runDir());
         });
 
         JobServer server = new JobServer(port, token, jobs);
@@ -92,20 +89,5 @@ final class ServeCommand implements Callable<Integer> {
         System.out.println("SpringShift job API listening on port " + server.port() + ", runs dir " + runsRoot);
         shutdown.await();
         return 0;
-    }
-
-    /**
-     * Same bar as the eval harness: a clean build alone isn't proof of a
-     * Boot 3 migration, so the final pom must also declare a Boot 3.x parent,
-     * and post-success verification against the original baseline must pass.
-     */
-    private static boolean isVerifiedMigration(MigrationPipeline.Outcome outcome) throws Exception {
-        MigrateReport report = outcome.report();
-        if (report.recipeExitCode() != 0 || !AgentLoop.isResolved(report.finalBuild())
-                || !report.postSuccessViolations().isEmpty()) {
-            return false;
-        }
-        String pom = Files.readString(outcome.runDir().resolve("workspace").resolve("pom.xml"));
-        return new SpringBootVersionDetector().isBoot3OrHigher(pom);
     }
 }

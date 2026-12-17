@@ -4,8 +4,8 @@ import java.nio.file.Path;
 import java.util.regex.Pattern;
 
 /**
- * Rejects a patch that deletes a whole test file, or removes a
- * {@code @Test}-annotated method from one.
+ * Rejects a patch that deletes a whole test file, moves one out of the test
+ * folder, or removes a {@code @Test}-annotated method from one.
  */
 public final class NoTestDeletionGuardrail implements GuardrailRule {
 
@@ -28,6 +28,12 @@ public final class NoTestDeletionGuardrail implements GuardrailRule {
 
             if (file.isFullFileDeletion()) {
                 return GuardrailVerdict.rejected(name(), "deletes a test file: " + file.oldPath());
+            }
+
+            boolean movedOut = TEST_ROOT.matcher(file.oldPath()).find()
+                    && file.newPath() != null && !TEST_ROOT.matcher(file.newPath()).find();
+            if (movedOut) {
+                return GuardrailVerdict.rejected(name(), "moves a test out of the test folder: " + file.oldPath());
             }
 
             for (String removedLine : file.removedLines()) {

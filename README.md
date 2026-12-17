@@ -1,10 +1,11 @@
 # SpringShift: verified Spring Boot 2.7 to 3.x migration agent
 
 A Java CLI and job service that migrates a Spring Boot 2.7 Maven project to Spring Boot 3.x and only calls it
-migrated if the result compiles on JDK 17, declares a Boot 3 parent, and still runs the project's original tests.
+migrated if the result compiles on JDK 17, declares a Boot 3 parent, and passes the project's original tests, not
+the agent's edited copies.
 OpenRewrite does the mechanical rewrite; a hand-written LLM tool-calling loop (no agent framework) handles what is left.
 
-[![CI](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml) ![Java 21](https://img.shields.io/badge/Java-21-blue) ![Maven](https://img.shields.io/badge/build-Maven-orange) ![unit tests](https://img.shields.io/badge/unit%20tests-130-informational) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
+[![CI](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ishaanvijaywargia12/Migration-Agent/actions/workflows/ci.yml) ![Java 21](https://img.shields.io/badge/Java-21-blue) ![Maven](https://img.shields.io/badge/build-Maven-orange) ![unit tests](https://img.shields.io/badge/unit%20tests-145-informational) ![License](https://img.shields.io/badge/license-Apache--2.0-green)
 
 ## Highlights
 
@@ -13,8 +14,11 @@ OpenRewrite does the mechanical rewrite; a hand-written LLM tool-calling loop (n
 - **5 ablation modes run on 2 real repos** (10 recorded runs) to isolate what the recipe, triage and model cascade each contribute.
 - **Caught its own false positive**: an ablation reported "success" on untouched JDK 8 code. The harness now builds on
   the target JDK and checks the declared Spring Boot version before reporting `resolved`.
-- **Guardrails in code, not in the prompt**: 5 diff rules reject patches that delete or weaken tests, swallow
-  exceptions, downgrade versions, or escape the repo; every model call, tool call and patch goes to `trace.jsonl`.
+- **The agent can't pass by editing the tests**: if it changed any, the originals are put back and run again on its
+  code. A Docker test swaps `assertEquals(90, …)` for `assertEquals(95, …)` to match broken code: the build goes green,
+  the migration is refused.
+- **Guardrails in code, not in the prompt**: 6 diff rules reject patches that delete or weaken tests, change which tests
+  run, swallow exceptions, downgrade versions, or escape the repo; every model call, tool call and patch goes to `trace.jsonl`.
 - **On eladmin, the cascade run used about 5x fewer tokens than the single-model run** (21,015 vs 103,306); neither
   run fixed the repo, and the comparison has caveats listed under [Results](#results).
 
@@ -28,7 +32,9 @@ OpenRewrite does the mechanical rewrite; a hand-written LLM tool-calling loop (n
 4. **Agent loop**: an LLM gets 7 tools (`read_file`, `search_code`, `propose_patch`, `run_build`, `run_tests`,
    `get_dependency_tree`, `lookup_migration_note`) and iterates under step, request and token budgets.
 5. **Verify**: success requires a clean build, a Boot 3.x parent in `pom.xml`, no drop in test count and no
-   increase in skipped tests compared with the original baseline.
+   increase in skipped tests compared with the original baseline. If the agent edited any file under `src/test`, the
+   tests from before it started (after the recipe, plus the triage renames) are restored and must pass too. If they
+   don't, its version is kept for a person to review and `migrate` exits with code 3.
 
 It runs as a CLI (`baseline`, `rewrite`, `migrate`, `evaluate`, `serve`) or as an async HTTP job API.
 
@@ -39,11 +45,11 @@ flowchart TD
     A["Public GitHub repo<br/>pinned commit SHA"] --> B["Baseline build and tests<br/>original JDK, Docker sandbox"]
     B --> C["OpenRewrite UpgradeSpringBoot_3_5"]
     C --> D["Rebuild and test on JDK 17"]
-    D -->|"all green"| V["Post-success verifier<br/>Boot 3 parent, test count, skipped count"]
+    D -->|"all green"| V["Verifier<br/>Boot 3 parent, test counts,<br/>original tests put back"]
     D -->|"failures left"| T["Deterministic triage<br/>javax to jakarta renames"]
     subgraph agentloop ["Hand-written agent loop"]
         M["Model cascade<br/>tier 0 Groq, tier 1 OpenRouter"] --> K["7 tools<br/>read, search, dependency tree, notes"]
-        K --> G["Guardrail engine<br/>5 diff rules"]
+        K --> G["Guardrail engine<br/>6 diff rules"]
         G -->|"accepted patch"| S["Apply with JGit<br/>offline rebuild in sandbox"]
         S -->|"no progress: escalate tier"| M
     end
@@ -176,8 +182,8 @@ Docker-outside-of-Docker (sandbox builds start as sibling containers through the
 ./mvnw test
 ```
 
-130 unit tests across 8 modules (buildparse 20, sandbox 5, rewrite 5, llm 23, guardrails 28, agent 34, eval 7,
-cli 8), all passing, under 10 seconds locally, no Docker or network. The agent loop is tested end to end with a scripted fake
+145 unit tests across 8 modules (buildparse 21, sandbox 5, rewrite 5, llm 23, guardrails 34, agent 35, eval 7,
+cli 15), all passing, under 10 seconds locally, no Docker or network. The agent loop is tested end to end with a scripted fake
 model and fake sandbox but real JGit patching and real build-output parsing; the chat client is tested against a real
 local HTTP server.
 
@@ -185,7 +191,7 @@ Integration tests are named `*IT` so the default run skips them:
 
 ```bash
 ./mvnw test -Dtest=RepoCheckoutIT -pl sandbox          # real git clone
-./mvnw test -Dtest=SandboxRunnerDockerIT -pl sandbox   # real Docker
+./mvnw test -Dtest='*DockerIT' -pl sandbox,cli -am -Dsurefire.failIfNoSpecifiedTests=false   # real Docker
 ```
 
 ## Infrastructure as code
@@ -217,8 +223,13 @@ applied to a real AWS account**, so the API Gateway to Cloud Map to ECS path is 
 - eladmin runs no tests (Surefire is hardcoded off in its pom), so it can only show compile-level success, and no mode
   resolved it.
 - On petclinic the recipe alone is enough, so the petclinic ablations say nothing about the LLM components.
-- Guardrails are text and diff heuristics, not AST analysis; `PostSuccessVerifier` is the backstop. JaCoCo coverage
-  comparison is not implemented.
+- Guardrails are text and diff heuristics, not AST analysis; re-running the original tests is the backstop. It covers
+  the standard `src/test` layout, and it can't tell a cheat from a test that genuinely had to change for Boot 3: both
+  go to a person. JaCoCo coverage comparison is not implemented.
+- The recorded runs above predate the original-tests check. Petclinic was run again with it on 2026-12-17
+  (`OPENREWRITE_ONLY`: resolved, 41 tests preserved, 757 s). eladmin was not re-run; no eladmin run was ever resolved.
+- A migration needs the network and about 4 GB of free Docker memory. Runs on 2026-12-17 failed when Docker ran out of
+  memory, and when a Gradle download stalled. Both were reported as not resolved.
 - `GitDiffSummarizer` does not handle line-ending-only changes deterministically (the 22 vs 23 count above).
 - The cloud deployment has not been applied; the job service keeps job metadata in memory and runs one job at a time.
 - `docker.sock` access is root-equivalent on the host; [infra/README.md](infra/README.md) lists the mitigations.
@@ -230,7 +241,7 @@ buildparse/   Maven console + Surefire XML parsing, failure classification
 sandbox/      Testcontainers build runner, JGit checkout, JDK detection
 rewrite/      OpenRewrite recipe runner, diff summary, Boot version detector
 llm/          OpenAI-compatible client, budgets, rate limiting, redaction
-guardrails/   5 patch rules + post-success verifier
+guardrails/   6 patch rules + post-success verifier
 agent/        agent loop, 7 tools, model cascade, javax->jakarta triage, tracing
 eval/         ablation modes, manifest loader, trace analysis, results table
 cli/          picocli commands and the HTTP job server

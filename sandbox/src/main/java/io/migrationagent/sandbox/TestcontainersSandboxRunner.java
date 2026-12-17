@@ -99,7 +99,14 @@ public final class TestcontainersSandboxRunner implements SandboxRunner {
         // code into $CODE, then `cat`-ing the file back out keeps
         // execInContainer's returned stdout and exit code both correct.
         String logFile = "/workspace/" + LIVE_LOG_FILE_NAME;
-        String mavenCommand = "cd /workspace && mvn -B " + String.join(" ", effectiveArgs)
+        //
+        // Old test reports and compiled tests go first. Maven leaves both in
+        // target/, so a build that stops compiling would be read as the last one
+        // that passed, and a deleted test would keep running. Done in the
+        // container because that's the user that wrote them.
+        String clearOldTests = "find . -type d '(' -path '*/target/surefire-reports'"
+                + " -o -path '*/target/test-classes' ')' -prune -exec rm -rf {} +";
+        String mavenCommand = "cd /workspace && " + clearOldTests + " && mvn -B " + String.join(" ", effectiveArgs)
                 + " > " + logFile + " 2>&1; CODE=$?; cat " + logFile + "; exit $CODE";
 
         try (GenericContainer<?> container = new GenericContainer<>(DockerImageName.parse(image))

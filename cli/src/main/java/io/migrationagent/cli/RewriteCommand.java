@@ -97,7 +97,7 @@ final class RewriteCommand implements Callable<Integer> {
             // read as a comparison point. Better to say plainly that the
             // recipe didn't finish than to print a number that looks
             // meaningful but isn't.
-            System.out.println("Recipe did not complete successfully — skipping the after-build measurement.");
+            System.out.println(RecipeFailure.describe(rewriteResult));
         }
 
         printSummary(beforeJdk, beforeBuild, rewriteResult, diff, afterJdk, afterBuild);

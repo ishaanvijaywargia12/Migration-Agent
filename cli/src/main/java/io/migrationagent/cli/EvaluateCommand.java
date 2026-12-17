@@ -7,6 +7,7 @@ import io.migrationagent.agent.LookupMigrationNoteTool;
 import io.migrationagent.agent.ModelCascade;
 import io.migrationagent.agent.ProposePatchTool;
 import io.migrationagent.agent.ReadFileTool;
+import io.migrationagent.agent.ReferenceTests;
 import io.migrationagent.agent.RunBuildTool;
 import io.migrationagent.agent.RunTestsTool;
 import io.migrationagent.agent.SearchCodeTool;
@@ -21,7 +22,6 @@ import io.migrationagent.eval.TraceAnalyzer;
 import io.migrationagent.rewrite.GitDiffSummarizer;
 import io.migrationagent.rewrite.RepoDiff;
 import io.migrationagent.rewrite.SpringBootMigrationRecipe;
-import io.migrationagent.rewrite.SpringBootVersionDetector;
 import io.migrationagent.sandbox.RepoCheckout;
 import io.migrationagent.sandbox.SandboxResult;
 import io.migrationagent.sandbox.SandboxRunner;
@@ -134,7 +134,7 @@ final class EvaluateCommand implements Callable<Integer> {
                 preAgentBuild = BuildAndTestStep.run(
                         runner, workspace, TARGET_JDK, buildTimeout, runDir.resolve("after-rewrite-build-output.log"));
             } else {
-                System.out.println("Recipe did not complete successfully.");
+                System.out.println(RecipeFailure.describe(rewriteResult));
                 preAgentBuild = baselineBuild;
             }
         } else {
@@ -148,6 +148,7 @@ final class EvaluateCommand implements Callable<Integer> {
                     runner, workspace, TARGET_JDK, buildTimeout, runDir.resolve("after-rewrite-build-output.log"));
         }
 
+        ReferenceTests originalTests = ReferenceTests.captureBeforeAgent(workspace);
         BuildResult finalBuild = preAgentBuild;
         TraceAnalyzer.TraceSummary traceSummary = new TraceAnalyzer.TraceSummary(
                 0, 0, Map.of(), 0, 0, Map.of(), "n/a", 0);
@@ -182,24 +183,23 @@ final class EvaluateCommand implements Callable<Integer> {
             traceSummary = new TraceAnalyzer().analyze(traceFile);
         }
 
+        // The same bar as `migrate` and `serve`. The Boot 3 check in it matters most for
+        // LLM_ONLY, where old Boot 2.7 code may simply happen to still pass on JDK 17.
+        MigrationVerifier.Verdict verdict = MigrationVerifier.verify(
+                baselineBuild, finalBuild, originalTests, workspace,
+                () -> BuildAndTestStep.run(runner, workspace, TARGET_JDK, buildTimeout,
+                        runDir.resolve("original-tests-build-output.log")));
+        finalBuild = verdict.build();
+
         long wallClockSeconds = Duration.between(wallClockStart, Instant.now()).toSeconds();
         boolean testsPreserved = finalBuild.testsTotal() >= baselineBuild.testsTotal()
                 && finalBuild.testsSkipped() <= baselineBuild.testsSkipped();
-
-        // A clean build/test pass alone can't distinguish "migrated to Boot 3"
-        // from "old Boot 2.7 code happened to still compile on JDK 17 without
-        // migrating at all" — only matters for ablations that can skip the
-        // OpenRewrite recipe entirely (LLM_ONLY), but checked unconditionally
-        // for consistency; every other mode already bumps this via the recipe.
-        String finalPomXml = Files.readString(workspace.resolve("pom.xml"));
-        boolean actuallyOnBoot3 = new SpringBootVersionDetector().isBoot3OrHigher(finalPomXml);
-        boolean finalResolved = AgentLoop.isResolved(finalBuild) && actuallyOnBoot3;
 
         EvalResult result = new EvalResult(
                 repoName, ablation,
                 baselineBuild.compiled(), baselineBuild.testsTotal(),
                 recipeExitCode, filesChanged,
-                finalResolved, finalBuild.compiled(),
+                verdict.resolved(), finalBuild.compiled(),
                 finalBuild.testsTotal(), finalBuild.testsFailed(), finalBuild.testsErrored(),
                 testsPreserved,
                 traceSummary.iterationsCompleted(), traceSummary.totalModelCalls(),
@@ -210,7 +210,8 @@ final class EvaluateCommand implements Callable<Integer> {
         new ResultsTableWriter().appendRow(Path.of(resultsFile), result);
         System.out.println();
         System.out.println("=== Eval Result (" + repoName + " / " + ablation + ") ===");
-        System.out.println("Resolved: " + result.finalResolved() + "  Tests preserved: " + result.testsPreserved());
+        System.out.println("Resolved: " + result.finalResolved() + "  Tests preserved: " + result.testsPreserved()
+                + (verdict.violations().isEmpty() ? "" : "  Not trusted: " + verdict.violations()));
         System.out.println("Appended to " + resultsFile);
         return 0;
     }

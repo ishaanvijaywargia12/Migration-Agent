@@ -178,8 +178,9 @@ public final class AgentLoop {
         return current;
     }
 
+    /** Maven must agree: a build that failed or timed out after some tests passed isn't resolved. */
     public static boolean isResolved(BuildResult result) {
-        return result.compiled() && result.testsRan()
+        return result.mavenExitCode() == 0 && result.compiled() && result.testsRan()
                 && result.testsFailed() == 0 && result.testsErrored() == 0;
     }
 

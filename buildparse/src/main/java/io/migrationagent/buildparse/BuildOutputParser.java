@@ -27,9 +27,11 @@ public final class BuildOutputParser {
         // during `validate`, a dependency resolution failure, etc.) produces
         // no compile-error lines either, since compilation was never
         // attempted. testsRan is positive proof (Maven can't reach the test
-        // phase without a successful compile); otherwise fall back to the
-        // process exit code rather than silently assuming success.
-        boolean compiled = testsRan || mavenExitCode == 0;
+        // phase without a successful compile) unless a compile error was also
+        // printed, which happens when one module's tests ran before another
+        // module broke. Otherwise fall back to the process exit code rather
+        // than silently assuming success.
+        boolean compiled = mavenExitCode == 0 || (testsRan && compileFailures.isEmpty());
 
         List<Failure> allFailures = new ArrayList<>(compileFailures);
         allFailures.addAll(surefireResult.failures());

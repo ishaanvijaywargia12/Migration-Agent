@@ -111,6 +111,15 @@ class AgentLoopTest {
     }
 
     @Test
+    void aBuildMavenReportsAsFailedIsNeverResolvedHoweverCleanTheTestReportsLook() {
+        BuildResult failedBuild = new BuildResult(true, true, 41, 0, 0, 0, List.of(), Duration.ZERO, 1);
+        BuildResult timedOut = new BuildResult(true, true, 12, 0, 0, 0, List.of(), Duration.ZERO, SandboxResult.TIMED_OUT);
+
+        assertThat(AgentLoop.isResolved(failedBuild)).isFalse();
+        assertThat(AgentLoop.isResolved(timedOut)).isFalse();
+    }
+
+    @Test
     void stopsAfterMaxIterationsWithoutResolvingIfTheModelNeverFixesIt(@TempDir Path repoRoot) throws Exception {
         try (Git git = Git.init().setDirectory(repoRoot.toFile()).call()) {
             git.commit().setMessage("empty").setAllowEmpty(true).setSign(false).call();

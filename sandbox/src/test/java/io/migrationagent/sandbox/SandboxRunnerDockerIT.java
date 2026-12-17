@@ -52,4 +52,19 @@ class SandboxRunnerDockerIT {
             }
         }
     }
+
+    @Test
+    void aBuildThatStopsCompilingLeavesNoTestReportsFromTheBuildBefore(@TempDir Path workspace) throws Exception {
+        copyFixtureProject(workspace);
+        SandboxRunner runner = new TestcontainersSandboxRunner();
+        runner.run(workspace, List.of("test"), 17, Duration.ofMinutes(5));
+        Path report = workspace.resolve("target/surefire-reports/TEST-com.example.CalculatorTest.xml");
+        assertThat(report).exists();
+
+        Files.writeString(workspace.resolve("src/main/java/com/example/Broken.java"), "package com.example; class Broken { Missing m; }");
+        SandboxResult broken = runner.run(workspace, List.of("test"), 17, Duration.ofMinutes(5));
+
+        assertThat(broken.exitCode()).isNotZero();
+        assertThat(report).doesNotExist();
+    }
 }

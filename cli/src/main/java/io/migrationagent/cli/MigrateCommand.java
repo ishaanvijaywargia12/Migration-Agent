@@ -47,12 +47,15 @@ final class MigrateCommand implements Callable<Integer> {
             description = "Path to a providers.yaml config — override to use your own providers/models.")
     String providersConfig;
 
+    /** Distinct from picocli's 1 (crashed) and 2 (bad arguments). */
+    static final int UNRESOLVED_EXIT_CODE = 3;
+
     @Override
     public Integer call() throws Exception {
-        new MigrationPipeline(Path.of("runs")).run(new MigrationPipeline.Request(
+        MigrationPipeline.Outcome outcome = new MigrationPipeline(Path.of("runs")).run(new MigrationPipeline.Request(
                 repoUrl, commit, runId, jdkOverride,
                 Duration.ofSeconds(buildTimeoutSeconds), Duration.ofSeconds(rewriteTimeoutSeconds),
                 provider, budgetSteps, Path.of(envFile), Path.of(providersConfig)));
-        return 0;
+        return outcome.report().resolved() ? 0 : UNRESOLVED_EXIT_CODE;
     }
 }

@@ -1,8 +1,10 @@
 package io.migrationagent.agent;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -17,7 +19,8 @@ import java.util.regex.Pattern;
  * not to second-guess a fixed, known-safe harness transformation).
  *
  * <p>Only packages with an unambiguous, total javax→jakarta rename are
- * included. {@code javax.annotation} is deliberately excluded:
+ * included ({@code javax.transaction.xa} stays: it ships with the JDK).
+ * {@code javax.annotation} is deliberately excluded:
  * {@code javax.annotation.processing.*} is JDK built-in and unrelated to
  * Jakarta EE, so a blanket substitution would wrongly rewrite it — the
  * handful of genuinely-moved {@code javax.annotation} types aren't worth
@@ -40,17 +43,21 @@ final class JavaxJakartaAutoFixer {
             return false;
         }
 
-        String content = Files.readString(file);
-        String fixed = content;
-        for (Map.Entry<String, String> rename : SAFE_PACKAGE_RENAMES.entrySet()) {
-            String importPattern = "\\bimport " + Pattern.quote(rename.getKey()) + "\\.";
-            fixed = fixed.replaceAll(importPattern, "import " + rename.getValue() + ".");
-        }
-
-        if (fixed.equals(content)) {
+        byte[] content = Files.readAllBytes(file);
+        byte[] fixed = fix(content);
+        if (Arrays.equals(fixed, content)) {
             return false;
         }
-        Files.writeString(file, fixed);
+        Files.write(file, fixed);
         return true;
+    }
+
+    byte[] fix(byte[] source) {
+        String fixed = new String(source, StandardCharsets.UTF_8);
+        for (Map.Entry<String, String> rename : SAFE_PACKAGE_RENAMES.entrySet()) {
+            String importPattern = "\\bimport (static )?" + Pattern.quote(rename.getKey()) + "\\.(?!xa\\.)";
+            fixed = fixed.replaceAll(importPattern, "import $1" + rename.getValue() + ".");
+        }
+        return fixed.getBytes(StandardCharsets.UTF_8);
     }
 }
